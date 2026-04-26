@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+
+set -e
+
+BASE="/home/gus/Documents/projects"
+
+DIR_PERSONAL="$BASE/imgustavo"
+DIR_PERSONAL2="$BASE/gustavo-x"
+DIR_FACU="$BASE/facu"
+DIR_GITLAB="$BASE/gitlab"
+
+MODE="normal"
+
+# =========================
+# 🔍 MODOS
+# =========================
+if [ "$1" == "fork" ]; then
+  MODE="fork"
+  shift
+elif [ "$1" == "mirror" ]; then
+  MODE="mirror"
+  shift
+fi
+
+# =========================
+# 🔍 ARGS
+# =========================
+if [[ "$1" == *"/"* ]]; then
+  REPO="$1"
+  PROFILE=""
+else
+  PROFILE="$1"
+  REPO="$2"
+fi
+
+if [ -z "$REPO" ]; then
+  echo "Uso:"
+  echo "  gclone usuario/repo"
+  echo "  gclone perfil usuario/repo"
+  echo "  gclone fork usuario/repo"
+  echo "  gclone mirror usuario/repo"
+  exit 1
+fi
+
+OWNER=$(echo "$REPO" | cut -d/ -f1)
+REPO_NAME=$(basename "$REPO" .git)
+
+# =========================
+# 🎛 FORK → elegir perfil
+# =========================
+if [ "$MODE" == "fork" ]; then
+  echo "¿Con qué perfil querés hacer el fork?"
+  select opt in personal personal2 facu gitlab; do
+    PROFILE=$opt
+    break
+  done
+fi
+
+# =========================
+# 🤖 AUTO-DETECCIÓN
+# =========================
+if [ "$MODE" == "normal" ] && [ -z "$PROFILE" ]; then
+  case "$OWNER" in
+    imgustavo) PROFILE="personal" ;;
+    gustavo-x) PROFILE="personal2" ;;
+    facu) PROFILE="facu" ;;
+  esac
+fi
+
+# =========================
+# 🎛 INTERACTIVO
+# =========================
+if [ -z "$PROFILE" ]; then
+  echo "Elegí perfil:"
+  select opt in personal personal2 facu gitlab; do
+    PROFILE=$opt
+    break
+  done
+fi
+
+# =========================
+# ⚙️ CONFIG
+# =========================
+case "$PROFILE" in
+  personal)
+    HOST="github-personal"
+    DIR="$DIR_PERSONAL"
+    NAME="Gustavo G"
+    EMAIL="6ustav@gmail.com"
+    GITHUB_USER_VAR="GITHUB_USER_PERSONAL"
+    GITHUB_TOKEN_VAR="GITHUB_TOKEN_PERSONAL"
+    ;;
+  personal2)
+    HOST="github-personal2"
+    DIR="$DIR_PERSONAL2"
+    NAME="GustavoX"
+    EMAIL="mail@gustavox.com"
+    GITHUB_USER_VAR="GITHUB_USER_WORK"
+    GITHUB_TOKEN_VAR="GITHUB_TOKEN_WORK"
+    ;;
+  facu)
+    HOST="github-facu"
+    DIR="$DIR_FACU"
+    NAME="Gustavo Godoy"
+    EMAIL="mail@gustavox.com"
+    GITHUB_USER_VAR="GITHUB_USER_FACU"
+    GITHUB_TOKEN_VAR="GITHUB_TOKEN_FACU"
+    ;;
+  gitlab)
+    HOST="gitlab"
+    DIR="$DIR_GITLAB"
+    NAME="GustavoX"
+    EMAIL="mail@gustavox.com"
+    ;;
+  *)
+    echo "❌ Perfil inválido"
+    exit 1
+    ;;
+esac
+
+TARGET="$DIR/$REPO_NAME"
+mkdir -p "$DIR"
+
+# =========================
+# 🔐 CREDENCIALES
+# =========================
+if [ "$MODE" != "normal" ]; then
+  [ -f ~/.gitcreds ] || { echo "❌ Falta ~/.gitcreds"; exit 1; }
+  source ~/.gitcreds
+fi
+
+# =========================
+# 🚀 FORK
+# =========================
+if [ "$MODE" == "fork" ]; then
+
+  # ---------- GITHUB ----------
+  if [ "$PROFILE" != "gitlab" ]; then
+
+    USER_VAR=${!GITHUB_USER_VAR}
+    TOKEN_VAR=${!GITHUB_TOKEN_VAR}
+
+    [ -z "$USER_VAR" ] && { echo "❌ USER vacío"; exit 1; }
+    [ -z "$TOKEN_VAR" ] && { echo "❌ TOKEN vacío"; exit 1; }
+
+    echo "🍴 Fork en GitHub como $USER_VAR..."
+
+    curl -s -X POST \
+      -H "Authorization: token $TOKEN_VAR" \
+      https://api.github.com/repos/$OWNER/$REPO_NAME/forks > /dev/null
+
+    echo "⏳ Esperando fork..."
+    for i in {1..10}; do
+      if git ls-remote git@$HOST:$USER_VAR/$REPO_NAME.git &>/dev/null; then
+        break
+      fi
+      sleep 2
+    done
+
+    git clone git@$HOST:$USER_VAR/$REPO_NAME.git "$TARGET"
+    cd "$TARGET"
+    git remote add upstream git@github.com:$OWNER/$REPO_NAME.git
+
+  # ---------- GITLAB ----------
+  else
+
+    [ -z "$GITLAB_TOKEN" ] && { echo "❌ TOKEN GitLab faltante"; exit 1; }
+    [ -z "$GITLAB_USER" ] && { echo "❌ USER GitLab faltante"; exit 1; }
+
+    echo "Visibilidad:"
+    select vis in public private; do
+      VISIBILITY=$vis
+      break
+    done
+
+    echo "🍴 Fork en GitLab..."
+
+    PROJECT_ID=$(curl -s \
+      "https://gitlab.com/api/v4/projects?search=$REPO_NAME" \
+      | jq -r ".[] | select(.path==\"$REPO_NAME\") | .id" | head -n1)
+
+    curl -s -X POST \
+      --header "PRIVATE-TOKEN: $GITLAB_TOKEN" \
+      "https://gitlab.com/api/v4/projects/$PROJECT_ID/fork" > /dev/null
+
+    echo "⏳ Esperando fork en GitLab..."
+
+    for i in {1..10}; do
+      FORK_ID=$(curl -s \
+        --header "PRIVATE-TOKEN: $GITLAB_TOKEN" \
+        "https://gitlab.com/api/v4/projects?owned=true&search=$REPO_NAME" \
+        | jq -r ".[0].id")
+
+      if [ "$FORK_ID" != "null" ] && [ -n "$FORK_ID" ]; then
+        break
+      fi
+      sleep 2
+    done
+
+    echo "🔓 Cambiando visibilidad a $VISIBILITY..."
+
+    curl -s -X PUT \
+      --header "PRIVATE-TOKEN: $GITLAB_TOKEN" \
+      "https://gitlab.com/api/v4/projects/$FORK_ID?visibility=$VISIBILITY" > /dev/null
+
+    git clone git@$HOST:$GITLAB_USER/$REPO_NAME.git "$TARGET"
+    cd "$TARGET"
+  fi
+
+# =========================
+# 🔁 MIRROR
+# =========================
+elif [ "$MODE" == "mirror" ]; then
+
+  [ -z "$GITLAB_TOKEN" ] && { echo "❌ TOKEN GitLab faltante"; exit 1; }
+  [ -z "$GITLAB_USER" ] && { echo "❌ USER GitLab faltante"; exit 1; }
+
+  echo "Visibilidad:"
+  select vis in public private; do
+    VISIBILITY=$vis
+    break
+  done
+
+  echo "🔁 Clonando desde GitHub..."
+  git clone https://github.com/$OWNER/$REPO_NAME.git "$TARGET"
+  cd "$TARGET"
+
+  echo "📦 Creando repo en GitLab..."
+
+  curl -s --header "PRIVATE-TOKEN: $GITLAB_TOKEN" \
+    -X POST "https://gitlab.com/api/v4/projects?name=$REPO_NAME&visibility=$VISIBILITY" > /dev/null
+
+  git remote remove origin
+  git remote add origin git@gitlab:$GITLAB_USER/$REPO_NAME.git
+
+  DEFAULT_BRANCH=$(git symbolic-ref --short HEAD)
+
+  echo "🚀 Subiendo..."
+  git push -u origin "$DEFAULT_BRANCH"
+
+else
+  echo "📦 Clonando..."
+  git clone git@$HOST:$REPO "$TARGET"
+  cd "$TARGET"
+fi
+
+# =========================
+# 🧠 CONFIG GIT
+# =========================
+git config user.name "$NAME"
+git config user.email "$EMAIL"
+
+# =========================
+# 🚀 VSCODIUM
+# =========================
+if command -v codium &> /dev/null; then
+  codium "$TARGET"
+elif command -v code &> /dev/null; then
+  code "$TARGET"
+fi
+
+echo "✅ Listo: $PROFILE -> $REPO_NAME"
